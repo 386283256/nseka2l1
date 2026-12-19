@@ -1,0 +1,12 @@
+[submodule "distorm"]
+	path = distorm
+	url = https://github.com/gdabah/distorm.git
+[submodule "stb"]
+	path = stb
+	url = https://github.com/nothings/stb.git
+[submodule "demo/d3d12/imgui"]
+	path = demo/d3d12/imgui
+	url = https://github.com/ocornut/imgui.git
+[submodule "rawpdb/raw_pdb"]
+	path = rawpdb/raw_pdb
+	url = https://github.com/MolecularMatters/raw_pdb.git

@@ -1,0 +1,36 @@
+.vscode/*
+build/*
+build-switch/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+.vs
+src/emu/lazarus/backup/*
+src/emu/lazarus/lib/*
+src/emu/lazarus/drives/*
+src/emu/lazarus/*.dll
+src/emu/common/include/common/configure.h
+src/emu/common/include/common/version.h
+CMakeSettings.json
+.vscode
+out
+.metadata
+cmake-build-*
+.idea
+
+# ---- nseka2l1 追加 ----
+# nro 单独分发，不进版本库（避免仓库膨胀 41MB/次）
+dist/
+# 运行期日志（模拟器会往工程目录写 EKA2L1.log）
+*.log
+EKA2L1*.txt
+# 本地 AI 记忆与临时脚本
+.workbuddy-ai/
+.tmp_deploy.py
+# 防止误提交密钥与大型二进制
+*.nro
+*.nsp
+*.keys
+keys.dat
+__pycache__/
+*.pyc

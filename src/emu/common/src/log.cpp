@@ -1,0 +1,389 @@
+/*
+ * Copyright (c) 2018 EKA2L1 Team.
+ * Copyright 2018 Citra Emulator Project.
+ * 
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ * 
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ * 
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <common/algorithm.h>
+#include <common/fileutils.h>
+#include <common/log.h>
+#include <common/platform.h>
+#include <common/pystr.h>
+
+#include <spdlog/spdlog.h>
+
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#ifdef _MSC_VER
+#include <spdlog/sinks/msvc_sink.h>
+#elif EKA2L1_PLATFORM_ANDROID
+#include "spdlog/sinks/android_sink.h"
+#endif
+
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/sinks/dist_sink.h>
+
+#if EKA2L1_PLATFORM(WIN32)
+#include <Windows.h>
+#include <wincon.h>
+#endif
+
+namespace eka2l1 {
+    bool already_setup = false;
+
+    const char *log_class_to_string(const log_class cls) {
+        if (cls >= LOG_CLASS_COUNT) {
+            return nullptr;
+        }
+
+#define LOGCLASS(name, short_nice_name, nice_name) short_nice_name,
+        static const char *LOG_CLASS_NAME_ARRAYS[LOG_CLASS_COUNT] = {
+#include <common/logclass.def>
+#undef LOGCLASS
+        };
+
+        return LOG_CLASS_NAME_ARRAYS[static_cast<int>(cls)];
+    }
+
+    bool string_to_log_class(const char *str, log_class &result) {
+#define LOGCLASS(name, short_nice_name, nice_name) if (eka2l1::common::compare_ignore_case(short_nice_name, str) == 0) { result = name; return true; }
+#include <common/logclass.def>
+#undef LOGCLASS
+
+        return false;
+    }
+
+    bool string_to_log_level(const char *str, spdlog::level::level_enum &level) {
+        if (common::compare_ignore_case(str, "Debug") == 0) {
+            level = spdlog::level::debug;
+            return true;
+        }
+
+        if ((common::compare_ignore_case(str, "Error") == 0) || (common::compare_ignore_case(str, "Err") == 0)) {
+            level = spdlog::level::err;
+            return true;
+        }
+
+        if (common::compare_ignore_case(str, "Trace") == 0) {
+            level = spdlog::level::trace;
+            return true;
+        }
+
+        if ((common::compare_ignore_case(str, "Warn") == 0) || (common::compare_ignore_case(str, "Warning") == 0)) {
+            level = spdlog::level::warn;
+            return true;
+        }
+
+        if (common::compare_ignore_case(str, "Critical") == 0) {
+            level = spdlog::level::critical;
+            return true;
+        }
+
+        if (common::compare_ignore_case(str, "Info") == 0) {
+            level = spdlog::level::info;
+            return true;
+        }
+
+        if (common::compare_ignore_case(str, "Off") == 0) {
+            level = spdlog::level::off;
+            return true;
+        }
+
+        return false;
+    }
+
+    log_filterings::log_filterings() {
+#if defined(__SWITCH__) && defined(NDEBUG)
+        // Switch Release 默认只保留 warn 及以上级别，避免大量 TRACE/DEBUG/INFO
+        // 的 fmt 格式化与 SD 卡写盘开销拖慢启动和游戏帧率。
+        reset_all(spdlog::level::warn);
+#else
+        reset_all(spdlog::level::trace);
+#endif
+    }
+
+    bool log_filterings::set_minimum_level(const log_class cls, const spdlog::level::level_enum level) {
+        if (cls >= LOG_CLASS_COUNT) {
+            return false;
+        }
+
+        levels_[static_cast<int>(cls)] = level;
+        return true;
+    }
+
+    bool log_filterings::is_passed(const log_class cls, const spdlog::level::level_enum level) {
+        return (cls < LOG_CLASS_COUNT) && (level >= levels_[static_cast<int>(cls)]);
+    }
+
+    void log_filterings::reset_all(const spdlog::level::level_enum level) {
+        std::fill(levels_, levels_ + LOG_CLASS_COUNT, level);
+    }
+
+    void log_filterings::parse_filter_string(const std::string &filtering_str) {
+        // Format is taken from citra!
+        common::pystr filter_pstr(filtering_str);
+        std::vector<common::pystr> rules = filter_pstr.split(' ');
+
+        for (const common::pystr &rule: rules) {
+            std::vector<common::pystr> comp = rule.split(':');
+            if (comp.size() != 2) {
+                LOG_ERROR(COMMON, "Rule {} is invalid (valid format: <class>:<level>)!", filtering_str);
+            } else {
+                spdlog::level::level_enum level_in_rule;
+                if (!string_to_log_level(comp[1].cstr(), level_in_rule)) {
+                    LOG_ERROR(COMMON, "Unrecognised level {} in rule {}", comp[1].std_str(), rule.std_str());
+                    continue;
+                }
+
+                log_class class_in_rule;
+                if (comp[0] == "*") {
+                    reset_all(level_in_rule);
+                } else {
+                    if (!string_to_log_class(comp[0].cstr(), class_in_rule)) {
+                        LOG_ERROR(COMMON, "Unrecognized class {} in rule {}", comp[0].std_str(), rule.std_str());
+                    } else {
+                        set_minimum_level(class_in_rule, level_in_rule);
+                    }
+                }
+            }
+        }
+    }
+
+    namespace log {
+        std::shared_ptr<spdlog::logger> spd_logger;
+        std::unique_ptr<log_filterings> filterings;
+        std::shared_ptr<spdlog::sinks::stdout_color_sink_mt> stdout_color_sink;
+        std::shared_ptr<spdlog::sinks::dist_sink_mt> color_dist_sink;
+
+        bool console_shown = false;
+
+        struct imgui_logger_sink : public spdlog::sinks::base_sink<std::mutex> {
+            explicit imgui_logger_sink(std::shared_ptr<base_logger> _logger)
+                : logger(_logger.get()) {}
+
+            void set_force_clear(bool clear) {
+                force_clear = clear;
+            }
+
+        private:
+            base_logger *logger;
+            bool force_clear = false;
+
+        protected:
+            void sink_it_(const spdlog::details::log_msg &msg) override {
+                spdlog::memory_buf_t formatted;
+                base_sink<std::mutex>::formatter_->format(msg, formatted);
+
+                const std::string real_msg = fmt::to_string(formatted);
+                logger->log(real_msg.c_str());
+
+                if (force_clear) {
+                    flush_();
+                }
+            }
+
+            void flush_() override {
+                //logger->clear();
+            }
+        };
+
+        void setup_log(std::shared_ptr<base_logger> gui_logger) {
+            // 幂等：Switch 前端会在 main() 一开始（chdir 之后）先调一次，
+            // 保证启动日志能落盘；随后 stage_one() 再调一次时不应重复
+            // 轮转日志文件、重建 sink。
+            if (already_setup) {
+                return;
+            }
+
+            const char *log_file_name = "EKA2L1.log";
+            const char *log_file_name_prev = "EKA2L1_TakeThis.log";
+
+            if (common::exists(log_file_name)) {
+                common::move_file(log_file_name, log_file_name_prev);
+            }
+
+            std::vector<spdlog::sink_ptr> sinks;
+
+#if EKA2L1_PLATFORM(WIN32)
+            DeleteFileA(log_file_name);
+#else
+            remove(log_file_name);
+#endif
+
+            color_dist_sink = std::make_shared<spdlog::sinks::dist_sink_mt>();
+
+            sinks.push_back(color_dist_sink);
+            sinks.push_back(std::make_shared<spdlog::sinks::basic_file_sink_mt>(log_file_name));
+
+#ifdef _MSC_VER
+            sinks.push_back(std::make_shared<spdlog::sinks::msvc_sink_st>());
+#elif EKA2L1_PLATFORM(ANDROID)
+            sinks.push_back(std::make_shared<spdlog::sinks::android_sink_mt>());
+#endif
+            if (gui_logger) {
+                sinks.push_back(std::make_shared<imgui_logger_sink>(gui_logger));
+            }
+
+            spd_logger = std::make_unique<spdlog::logger>("EKA2L1 Logger", begin(sinks), end(sinks));
+            spdlog::set_default_logger(spd_logger);
+
+            spdlog::set_error_handler([](const std::string &msg) {
+                std::cerr << "spdlog error: " << msg << std::endl;
+            });
+
+            spdlog::set_pattern("%L %^%v%$");
+            spdlog::set_level(spdlog::level::trace);
+
+            // 原来这里是 flush_on(debug)：级别设成 trace 之后，意味着**每一行**日志
+            // 都要 fflush 一次。Switch 上日志文件在 SD 卡，逐行 flush 的代价是
+            // 每行一次写盘系统调用 —— 一次应用启动能刷出上万行，光落盘就要好几秒。
+            //
+            // 后来改成 flush_on(warn)，实测仍然致命：模拟器里有几条 WARN 是**按帧**
+            // 触发的（Service.Window 的 "Unimplemented graphics context opcode"、
+            // "Getting packed struct with mismatch size" 等），一次运行能刷几百上千条。
+            // 每条 WARN 一次 SD 卡同步写（单次 10~50ms），累计就是十几秒的纯 I/O 阻塞，
+            // 表现就是「明明 CPU 没跑满，画面却卡成幻灯片」。
+            //
+            // 现在只在 error 以上立即落盘，其余全靠 500ms 的定时 flush：
+            // 正常情况下最多丢半秒日志，崩溃时 error 一定已经写进去了。
+            spd_logger->flush_on(spdlog::level::err);
+
+            try {
+                // 定时 flush 会额外起一个线程。万一线程创建失败（内存吃紧），
+                // 不能因此把整个启动拖死 —— 退化成只靠 flush_on 也行。
+#if defined(__SWITCH__)
+                spdlog::flush_every(std::chrono::milliseconds(500));
+#else
+                spdlog::flush_every(std::chrono::milliseconds(150));
+#endif
+            } catch (const std::exception &e) {
+                std::cerr << "spdlog periodic flush unavailable: " << e.what() << std::endl;
+            }
+
+            // Setup the filterings
+            filterings = std::make_unique<log_filterings>();
+            already_setup = true;
+        }
+
+        void flush_log() {
+            // 平时靠 500ms 定时 flush，崩溃时最多丢半秒日志。UI 收尾 / 退出流程
+            // 这种「下一步可能就崩」的地方要主动刷一次，否则日志会停在半路，
+            // 看不出到底死在哪一步。
+            if (spd_logger) {
+                spd_logger->flush();
+            }
+        }
+
+        void shutdown_log() {
+            if (spd_logger) {
+                spd_logger->flush();
+                spd_logger.reset();
+            }
+            spdlog::shutdown();
+        }
+        
+        // See https://github.com/citra-emu/citra/blob/master/src/citra_qt/debugger/console.cpp
+        void toggle_console() {
+            if (!already_setup) {
+                return;
+            }
+
+#ifdef _WIN32
+            FILE *temp = nullptr;
+#endif
+
+            if (!console_shown) {
+#ifdef _WIN32
+                if (AllocConsole()) {
+#endif
+
+                stdout_color_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+                stdout_color_sink->set_pattern("%L %^%v%$");
+                stdout_color_sink->set_level(spdlog::level::trace);
+
+                color_dist_sink->add_sink(stdout_color_sink);
+                console_shown = true;
+
+#ifdef _WIN32
+                }
+#endif
+            } else {
+#ifdef _WIN32
+                if (FreeConsole()) {
+#endif
+                console_shown = false;
+                color_dist_sink->remove_sink(stdout_color_sink);
+                stdout_color_sink.reset();
+
+#ifdef _WIN32
+                }
+#endif
+            }
+        }
+        
+        bool is_console_enabled() {
+            return console_shown;
+        }
+
+        // 限流表：条目数很少（每个日志点每个 key 一条），线性查找完全够用，
+        // 而且避开了哈希表在启动早期的分配问题。
+        namespace {
+            struct throttle_entry {
+                const char *tag;
+                std::uint64_t key;
+                std::uint32_t count;
+            };
+
+            std::mutex throttle_mutex;
+            std::vector<throttle_entry> throttle_entries;
+
+            // 上限保护：万一某个日志点的 key 是变化的（比如传了地址），
+            // 不能让表无限长大。
+            constexpr std::size_t THROTTLE_MAX_ENTRIES = 512;
+        }
+
+        bool throttle_pass(const char *tag, std::uint64_t key, std::uint32_t limit) {
+            if (limit == 0) {
+                return true;
+            }
+
+            const std::lock_guard<std::mutex> guard(throttle_mutex);
+
+            for (auto &entry : throttle_entries) {
+                if ((entry.tag == tag) && (entry.key == key)) {
+                    if (entry.count < limit) {
+                        entry.count++;
+                        return true;
+                    }
+
+                    return false;
+                }
+            }
+
+            if (throttle_entries.size() >= THROTTLE_MAX_ENTRIES) {
+                // 表满了就一律放行，宁可多打一点也不要把日志彻底吞掉。
+                return true;
+            }
+
+            throttle_entries.push_back(throttle_entry{ tag, key, 1 });
+            return true;
+        }
+    }
+}
